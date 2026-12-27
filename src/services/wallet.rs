@@ -1,4 +1,5 @@
-use crate::domain::{CreateUserRequest, CreateWalletRequest, Transaction, User, Wallet};
+use crate::domain::{CreateWalletRequest, Transaction, Wallet};
+use crate::services::account::{assert_can_move_money, Direction};
 use crate::error::{AppError, AppResult};
 use crate::services::ledger::LedgerService;
 use rust_decimal::Decimal;
@@ -14,51 +15,12 @@ impl WalletService {
         Self { pool }
     }
 
-    pub async fn create_user(&self, req: CreateUserRequest) -> AppResult<User> {
-        let user = sqlx::query_as::<_, User>(
-            r#"
-            INSERT INTO users (email, full_name, phone)
-            VALUES ($1, $2, $3)
-            RETURNING id, email, full_name, phone, status, created_at, updated_at
-            "#,
-        )
-        .bind(&req.email)
-        .bind(&req.full_name)
-        .bind(&req.phone)
-        .fetch_one(&self.pool)
-        .await
-        .map_err(|e| {
-            if let sqlx::Error::Database(db) = &e {
-                if db.constraint() == Some("users_email_key") {
-                    return AppError::Validation("Email already registered".into());
-                }
-            }
-            AppError::from(e)
-        })?;
-
-        Ok(user)
-    }
-
-    pub async fn get_user(&self, user_id: Uuid) -> AppResult<User> {
-        sqlx::query_as::<_, User>(
-            r#"
-            SELECT id, email, full_name, phone, status, created_at, updated_at
-            FROM users WHERE id = $1
-            "#,
-        )
-        .bind(user_id)
-        .fetch_optional(&self.pool)
-        .await?
-        .ok_or_else(|| AppError::NotFound("User not found".into()))
-    }
-
     pub async fn create_wallet(
         &self,
         user_id: Uuid,
         req: CreateWalletRequest,
     ) -> AppResult<Wallet> {
-        // Verify user exists
-        self.get_user(user_id).await?;
+        let req = CreateWalletRequest { currency_code: req.currency_code.to_uppercase() };
 
         // Verify currency
         let currency_exists: bool = sqlx::query_scalar(
@@ -154,6 +116,7 @@ impl WalletService {
             .await?;
 
         let mut tx = self.pool.begin().await?;
+        assert_can_move_money(&mut tx, user_id, Direction::Credit).await?;
 
         let reference = generate_reference("DEP");
 
@@ -238,6 +201,7 @@ impl WalletService {
             .await?;
 
         let mut tx = self.pool.begin().await?;
+        assert_can_move_money(&mut tx, user_id, Direction::Debit).await?;
 
         let reference = generate_reference("WTH");
 

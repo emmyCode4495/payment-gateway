@@ -32,6 +32,16 @@ config = "0.14"
 
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
 
+argon2 = { version = "0.5", features = ["std"] }
+jsonwebtoken = "9"
+rand = "0.8"
+sha1 = "0.10"
+sha2 = "0.10"
+hmac = "0.12"
+aes-gcm = "0.10"
+hex = "0.4"
+data-encoding = "2"
+
 async-trait = "0.1"
 futures = "0.3"
 

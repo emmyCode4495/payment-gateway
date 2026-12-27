@@ -1,4 +1,5 @@
 use crate::domain::Transaction;
+use crate::services::account::{assert_can_move_money, Direction};
 use crate::error::{AppError, AppResult};
 use crate::services::ledger::LedgerService;
 use crate::services::wallet::WalletService;
@@ -52,6 +53,8 @@ impl TransferService {
 
         // Start database transaction - everything succeeds or everything rolls back
         let mut db_tx = self.pool.begin().await?;
+        assert_can_move_money(&mut db_tx, source_user_id, Direction::Debit).await?;
+        assert_can_move_money(&mut db_tx, dest_user_id, Direction::Credit).await?;
 
         let reference = generate_reference("TRF");
 

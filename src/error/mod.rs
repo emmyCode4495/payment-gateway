@@ -38,6 +38,21 @@ pub enum AppError {
     #[error("Unauthorized")]
     Unauthorized,
 
+    #[error("Invalid email or password")]
+    InvalidCredentials,
+
+    #[error("{0}")]
+    Forbidden(String),
+
+    #[error("{0}")]
+    Conflict(String),
+
+    #[error("Too many attempts. Try again later")]
+    RateLimited,
+
+    #[error("Invalid or expired code")]
+    InvalidCode,
+
     #[error("Internal error: {0}")]
     Internal(String),
 
@@ -92,6 +107,16 @@ impl IntoResponse for AppError {
             ),
             AppError::Validation(_) => (StatusCode::BAD_REQUEST, "validation_error", self.to_string()),
             AppError::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized", self.to_string()),
+            AppError::InvalidCredentials => (StatusCode::UNAUTHORIZED, "invalid_credentials", self.to_string()),
+            AppError::Forbidden(_) => (StatusCode::FORBIDDEN, "forbidden", self.to_string()),
+            AppError::Conflict(_) => (StatusCode::CONFLICT, "conflict", self.to_string()),
+            AppError::RateLimited => (StatusCode::TOO_MANY_REQUESTS, "rate_limited", self.to_string()),
+            AppError::InvalidCode => (StatusCode::BAD_REQUEST, "invalid_code", self.to_string()),
+            AppError::Database(sqlx::Error::Database(db))
+                if db.constraint() == Some("transactions_idempotency_key_key") =>
+            {
+                (StatusCode::CONFLICT, "duplicate_request", "This request is already being processed".to_string())
+            }
             AppError::Database(e) => {
                 tracing::error!("Database error: {:?}", e);
                 (

@@ -4,17 +4,6 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
-pub struct User {
-    pub id: Uuid,
-    pub email: String,
-    pub full_name: String,
-    pub phone: Option<String>,
-    pub status: String,
-    pub created_at: DateTime<Utc>,
-    pub updated_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, sqlx::FromRow)]
 pub struct Wallet {
     pub id: Uuid,
     pub user_id: Uuid,
@@ -136,13 +125,6 @@ pub struct WalletBalance {
 }
 
 // Request / Response DTOs
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct CreateUserRequest {
-    pub email: String,
-    pub full_name: String,
-    pub phone: Option<String>,
-}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub struct CreateWalletRequest {

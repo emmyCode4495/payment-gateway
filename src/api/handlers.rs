@@ -8,58 +8,55 @@ use serde::Deserialize;
 use std::str::FromStr;
 use uuid::Uuid;
 
+use crate::api::extract::AuthUser;
 use crate::domain::*;
+use crate::services::identity::require_pin;
 use crate::error::{AppError, AppResult};
 use crate::services::{hash_request, IdempotencyService, TransferService, WalletService};
 use crate::AppState;
 
-// ---------- Users ----------
-
-pub async fn create_user(
-    State(state): State<AppState>,
-    Json(req): Json<CreateUserRequest>,
-) -> AppResult<Json<ApiResponse<User>>> {
-    let svc = WalletService::new(state.pool.clone());
-    let user = svc.create_user(req).await?;
-    Ok(Json(ApiResponse::ok(user)))
-}
-
-pub async fn get_user(
-    State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
-) -> AppResult<Json<ApiResponse<User>>> {
-    let svc = WalletService::new(state.pool.clone());
-    let user = svc.get_user(user_id).await?;
-    Ok(Json(ApiResponse::ok(user)))
+fn scoped_key(user_id: Uuid, body_key: Option<&str>, headers: &HeaderMap) -> AppResult<Option<String>> {
+    let key = body_key.or_else(|| headers.get("Idempotency-Key").and_then(|v| v.to_str().ok()));
+    match key {
+        None => Ok(None),
+        Some(k) if (1..=80).contains(&k.len()) => Ok(Some(format!("{user_id}:{k}"))),
+        Some(_) => Err(AppError::Validation("Idempotency key must be 1-80 characters".into())),
+    }
 }
 
 // ---------- Wallets ----------
 
 pub async fn create_wallet(
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
+    auth: AuthUser,
     Json(req): Json<CreateWalletRequest>,
 ) -> AppResult<Json<ApiResponse<Wallet>>> {
     let svc = WalletService::new(state.pool.clone());
-    let wallet = svc.create_wallet(user_id, req).await?;
+    auth.require_verified()?;
+    let wallet = svc.create_wallet(auth.id, req).await?;
     Ok(Json(ApiResponse::ok(wallet)))
 }
 
 pub async fn list_wallets(
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
+    auth: AuthUser,
 ) -> AppResult<Json<ApiResponse<Vec<Wallet>>>> {
     let svc = WalletService::new(state.pool.clone());
-    let wallets = svc.get_user_wallets(user_id).await?;
+    let wallets = svc.get_user_wallets(auth.id).await?;
     Ok(Json(ApiResponse::ok(wallets)))
 }
 
 pub async fn get_wallet(
     State(state): State<AppState>,
+    auth: AuthUser,
     Path(wallet_id): Path<Uuid>,
 ) -> AppResult<Json<ApiResponse<Wallet>>> {
     let svc = WalletService::new(state.pool.clone());
     let wallet = svc.get_wallet(wallet_id).await?;
+    // 404 rather than 403: do not confirm that someone else's wallet exists.
+    if wallet.user_id != auth.id {
+        return Err(AppError::NotFound("Wallet not found".into()));
+    }
     Ok(Json(ApiResponse::ok(wallet)))
 }
 
@@ -67,26 +64,24 @@ pub async fn get_wallet(
 
 pub async fn deposit(
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
+    auth: AuthUser,
     headers: HeaderMap,
     Json(req): Json<DepositRequest>,
 ) -> AppResult<Json<ApiResponse<TransactionResponse>>> {
+    if !state.config.allow_simulated_deposits {
+        return Err(AppError::Forbidden("Simulated deposits are disabled".into()));
+    }
+    auth.require_verified()?;
+
     let amount = Decimal::from_str(&req.amount)
         .map_err(|_| AppError::InvalidAmount("Invalid amount format".into()))?;
 
-    let idem_key = req
-        .idempotency_key
-        .clone()
-        .or_else(|| {
-            headers
-                .get("Idempotency-Key")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        });
+    // Keys are scoped to the caller, so one user can never replay another's response.
+    let idem_key = scoped_key(auth.id, req.idempotency_key.as_deref(), &headers)?;
 
     // Idempotency check
     if let Some(ref key) = idem_key {
-        let body_hash = hash_request(&serde_json::to_string(&req).unwrap_or_default());
+        let body_hash = hash_request(&format!("deposit:{}", serde_json::to_string(&req).unwrap_or_default()));
         let idem = IdempotencyService::new(state.redis.clone(), state.pool.clone());
 
         if let Some(cached) = idem
@@ -99,7 +94,7 @@ pub async fn deposit(
         let svc = WalletService::new(state.pool.clone());
         let tx = svc
             .deposit(
-                user_id,
+                auth.id,
                 amount,
                 &req.currency_code.to_uppercase(),
                 req.description.as_deref(),
@@ -116,7 +111,7 @@ pub async fn deposit(
     let svc = WalletService::new(state.pool.clone());
     let tx = svc
         .deposit(
-            user_id,
+            auth.id,
             amount,
             &req.currency_code.to_uppercase(),
             req.description.as_deref(),
@@ -131,25 +126,25 @@ pub async fn deposit(
 
 pub async fn withdraw(
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
+    auth: AuthUser,
     headers: HeaderMap,
     Json(req): Json<WithdrawRequest>,
 ) -> AppResult<Json<ApiResponse<TransactionResponse>>> {
+    auth.require_verified()?;
+    let pin = headers
+        .get("X-Transaction-Pin")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::Validation("X-Transaction-Pin header is required".into()))?;
+    require_pin(&state.pool, auth.id, pin).await?;
+
     let amount = Decimal::from_str(&req.amount)
         .map_err(|_| AppError::InvalidAmount("Invalid amount format".into()))?;
 
-    let idem_key = req
-        .idempotency_key
-        .clone()
-        .or_else(|| {
-            headers
-                .get("Idempotency-Key")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        });
+    // Keys are scoped to the caller, so one user can never replay another's response.
+    let idem_key = scoped_key(auth.id, req.idempotency_key.as_deref(), &headers)?;
 
     if let Some(ref key) = idem_key {
-        let body_hash = hash_request(&serde_json::to_string(&req).unwrap_or_default());
+        let body_hash = hash_request(&format!("withdraw:{}", serde_json::to_string(&req).unwrap_or_default()));
         let idem = IdempotencyService::new(state.redis.clone(), state.pool.clone());
 
         if let Some(cached) = idem
@@ -162,7 +157,7 @@ pub async fn withdraw(
         let svc = WalletService::new(state.pool.clone());
         let tx = svc
             .withdraw(
-                user_id,
+                auth.id,
                 amount,
                 &req.currency_code.to_uppercase(),
                 req.description.as_deref(),
@@ -178,7 +173,7 @@ pub async fn withdraw(
     let svc = WalletService::new(state.pool.clone());
     let tx = svc
         .withdraw(
-            user_id,
+            auth.id,
             amount,
             &req.currency_code.to_uppercase(),
             req.description.as_deref(),
@@ -193,25 +188,25 @@ pub async fn withdraw(
 
 pub async fn transfer(
     State(state): State<AppState>,
-    Path(source_user_id): Path<Uuid>,
+    auth: AuthUser,
     headers: HeaderMap,
     Json(req): Json<TransferRequest>,
 ) -> AppResult<Json<ApiResponse<TransactionResponse>>> {
+    auth.require_verified()?;
+    let pin = headers
+        .get("X-Transaction-Pin")
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| AppError::Validation("X-Transaction-Pin header is required".into()))?;
+    require_pin(&state.pool, auth.id, pin).await?;
+
     let amount = Decimal::from_str(&req.amount)
         .map_err(|_| AppError::InvalidAmount("Invalid amount format".into()))?;
 
-    let idem_key = req
-        .idempotency_key
-        .clone()
-        .or_else(|| {
-            headers
-                .get("Idempotency-Key")
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        });
+    // Keys are scoped to the caller, so one user can never replay another's response.
+    let idem_key = scoped_key(auth.id, req.idempotency_key.as_deref(), &headers)?;
 
     if let Some(ref key) = idem_key {
-        let body_hash = hash_request(&serde_json::to_string(&req).unwrap_or_default());
+        let body_hash = hash_request(&format!("transfer:{}", serde_json::to_string(&req).unwrap_or_default()));
         let idem = IdempotencyService::new(state.redis.clone(), state.pool.clone());
 
         if let Some(cached) = idem
@@ -224,7 +219,7 @@ pub async fn transfer(
         let svc = TransferService::new(state.pool.clone());
         let tx = svc
             .transfer(
-                source_user_id,
+                auth.id,
                 req.dest_user_id,
                 amount,
                 &req.currency_code.to_uppercase(),
@@ -241,7 +236,7 @@ pub async fn transfer(
     let svc = TransferService::new(state.pool.clone());
     let tx = svc
         .transfer(
-            source_user_id,
+            auth.id,
             req.dest_user_id,
             amount,
             &req.currency_code.to_uppercase(),
@@ -269,12 +264,12 @@ fn default_limit() -> i64 {
 
 pub async fn list_transactions(
     State(state): State<AppState>,
-    Path(user_id): Path<Uuid>,
+    auth: AuthUser,
     Query(query): Query<ListTxQuery>,
 ) -> AppResult<Json<ApiResponse<Vec<TransactionResponse>>>> {
     let limit = query.limit.clamp(1, 100);
     let svc = WalletService::new(state.pool.clone());
-    let txs = svc.list_transactions(user_id, limit, query.offset).await?;
+    let txs = svc.list_transactions(auth.id, limit, query.offset.max(0)).await?;
     let responses: Vec<_> = txs.into_iter().map(TransactionResponse::from).collect();
     Ok(Json(ApiResponse::ok(responses)))
 }

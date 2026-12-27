@@ -1,4 +1,5 @@
 use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::Executor;
 use std::time::Duration;
 
 pub async fn create_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
@@ -10,32 +11,45 @@ pub async fn create_pool(database_url: &str) -> Result<PgPool, sqlx::Error> {
         .await
 }
 
-/// Run the init migration.
-/// sqlx::query() only accepts a single statement, so we split the file.
+const MIGRATIONS: &[(&str, &str)] = &[
+    ("001_init", include_str!("../../migrations/001_init.sql")),
+    ("002_auth_users", include_str!("../../migrations/002_auth_users.sql")),
+];
+
+/// Applies each migration exactly once, each inside its own transaction.
 pub async fn run_migrations(pool: &PgPool) -> Result<(), sqlx::Error> {
-    let sql = include_str!("../../migrations/001_init.sql");
+    let mut conn = pool.acquire().await?;
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS schema_migrations (
+            name TEXT PRIMARY KEY, applied_at TIMESTAMPTZ NOT NULL DEFAULT NOW())",
+    )
+    .await?;
 
-    // Split on semicolons, keep non-empty statements
-    for statement in sql.split(';') {
-        let trimmed = statement.trim();
-        // Skip empty or comment-only chunks
-        if trimmed.is_empty() || trimmed.starts_with("--") && !trimmed.contains('\n') {
-            continue;
-        }
-        // Skip pure comment blocks
-        let without_comments: String = trimmed
-            .lines()
-            .filter(|l| !l.trim().starts_with("--"))
-            .collect::<Vec<_>>()
-            .join("\n")
-            .trim()
-            .to_string();
-        if without_comments.is_empty() {
-            continue;
-        }
+    // Databases created by the old runner already hold 001 but have no record of it.
+    conn.execute(
+        "INSERT INTO schema_migrations (name)
+         SELECT '001_init' WHERE to_regclass('public.users') IS NOT NULL
+         ON CONFLICT DO NOTHING",
+    )
+    .await?;
 
-        sqlx::query(trimmed).execute(pool).await?;
+    for (name, sql) in MIGRATIONS {
+        let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+        let done: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE name = $1)")
+                .bind(name)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !done {
+            // A plain &str runs through the simple protocol, so many statements are fine.
+            (&mut *tx).execute(*sql).await?;
+            sqlx::query("INSERT INTO schema_migrations (name) VALUES ($1)")
+                .bind(name)
+                .execute(&mut *tx)
+                .await?;
+            tracing::info!("Applied migration {}", name);
+        }
+        tx.commit().await?;
     }
-
     Ok(())
 }

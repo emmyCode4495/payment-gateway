@@ -2,6 +2,7 @@ mod api;
 mod domain;
 mod error;
 mod infra;
+mod security;
 mod services;
 
 use std::net::SocketAddr;
@@ -43,14 +44,9 @@ async fn main() -> anyhow::Result<()> {
         .expect("Failed to connect to PostgreSQL");
     tracing::info!("Connected to PostgreSQL");
 
-    // Run migrations (simple approach for learning)
-    // In production use `sqlx migrate run`
-    if let Err(e) = infra::db::run_migrations(&pool).await {
-        // Ignore "already exists" type errors on restart
-        tracing::warn!("Migration note: {}", e);
-    } else {
-        tracing::info!("Migrations applied");
-    }
+    // A half-migrated database is dangerous, so any failure stops startup.
+    infra::db::run_migrations(&pool).await?;
+    bootstrap_admin(&pool, &config).await?;
 
     // Redis
     let redis = create_redis(&config.redis_url)
@@ -73,7 +69,32 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Listening on http://{}", addr);
 
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    axum::serve(listener, app).await?;
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>()).await?;
 
+    Ok(())
+}
+
+/// Creates the first super_admin from the environment, once.
+async fn bootstrap_admin(pool: &PgPool, config: &Config) -> anyhow::Result<()> {
+    let (Some(email), Some(password)) = (&config.bootstrap_admin_email, &config.bootstrap_admin_password) else {
+        return Ok(());
+    };
+    let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM users WHERE role = 'super_admin')")
+        .fetch_one(pool)
+        .await?;
+    if exists {
+        return Ok(());
+    }
+    security::validate_password(password)?;
+    let hash = security::hash_secret(password.clone()).await?;
+    sqlx::query(
+        "INSERT INTO users (email, full_name, password_hash, role, email_verified_at)
+         VALUES ($1, 'Super Admin', $2, 'super_admin', NOW())",
+    )
+    .bind(services::identity::normalize_email(email)?)
+    .bind(hash)
+    .execute(pool)
+    .await?;
+    tracing::warn!("Created first super_admin: {}", email);
     Ok(())
 }
